@@ -72,6 +72,8 @@ scene = Compound(children=[shoulder.assembly, violin.block, rest.assembly])
 
 `rest.part` is the printable body. It is printed with its flat mounting face on the bed, so export it in its local frame and turn it over.
 
+To tune leg clearances for a new filament before printing a whole rest, print a fit coupon: `fit_coupon(leg)` from `parts.leg.fit_coupon` returns a small block with one leg site cut into it, and the site. It stands mounting face down, the way a rest body prints.
+
 ## Extending
 
 - **A new rest shape** is a function that returns a `RestGeometry`. Fit it to the shoulder by subtracting `shoulder.cutter(violin_mount)`, or, for an underside that can be shaped before it is built (levelled, blended), with the height-field helpers in `parts.rest.height_field`, as the W rest does.

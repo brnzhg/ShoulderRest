@@ -7,7 +7,9 @@ from pathlib import Path
 from build123d import Compound, Location, Rotation
 
 from shoulder_rest.parts.engraving.text_engraving import text_engraving
+from shoulder_rest.parts.leg.fit_coupon import fit_coupon
 from shoulder_rest.parts.leg.hinge_leg import HingeLeg
+from shoulder_rest.parts.leg.rod_retention import RodRetentionParameters
 from shoulder_rest.parts.rest import Rest
 from shoulder_rest.parts.rest.bar_rest import bar_rest_geometry
 from shoulder_rest.parts.rest.w_rest import (
@@ -55,6 +57,15 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(housing.global_location, site)
         self.assertTrue(scene.is_valid)
 
+
+    def test_fit_coupon_seats_a_leg(self) -> None:
+        coupon, site = fit_coupon(
+            HingeLeg(rod_retention=RodRetentionParameters()), label=text_engraving("0.10", font_size=5),
+        )
+        self.assertTrue(coupon.is_valid)
+        self.assertAlmostEqual(coupon.bounding_box().min.Z, 0, places=6)
+        for solid in site.leg().solids():
+            self.assertIsNone(solid & coupon)
 
 if __name__ == "__main__":
     unittest.main()
