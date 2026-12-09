@@ -5,21 +5,17 @@ through the head strokes, then straight to the left leg center along the tail.
 Front is the left side of that travel (usually -Y), back the right side.
 """
 
-from collections.abc import Iterable
+from itertools import pairwise
 from dataclasses import dataclass
-from math import cos, isfinite, radians, sin, tan
+from math import cos, isfinite, radians, sin, sqrt, tan
 
 from build123d import (
-    Axis, Bezier, BuildLine, BuildSketch, Compound, Edge, Face,
-    FilletPolyline, GeomType, Location, Mode, Part, Plane, Polyline, Pos,
-    Shape, Side, Sketch, Vector, Wire, extrude, fillet, make_face,
+    Axis, Bezier, Box, BuildLine, BuildSketch, Compound, Edge, Face,
+    FilletPolyline, GeomType, Location, Mode, Part, Plane, Polyline, Pos, PositionMode,
+    Shape, Side, Sketch, Vector, Wire, extrude, fillet, make_face, offset,
 )
 import numpy as np
-from build123d.topology import ShapeHistory
 from numpy.typing import NDArray
-from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet  # type: ignore[import-untyped]
-from OCP.Standard import Standard_Failure  # type: ignore[import-untyped]
-from OCP.StdFail import StdFail_NotDone  # type: ignore[import-untyped]
 
 from shoulder_rest.parts._validation import single_solid
 from shoulder_rest.parts.engraving import Engraving, engrave
@@ -108,6 +104,11 @@ class WHeadCapParameters:
             raise ValueError("Cap blend must be finite and nonnegative")
 
 
+STRIPE_RADIUS_GAP = 0.2
+"""How far, in mm, a stripe's depth must stay from the body's top radius."""
+MIN_STRIPE_CORNER_DEPTH = 0.4
+"""Shallowest groove allowed where the underside turns up into the sides, in mm."""
+
 CAP_HANDOVER = (0.25, 0.75)
 """Fractions along the head path, from the right tip, over which the right
 cap's floor hands over to the left cap's."""
@@ -115,45 +116,40 @@ cap's floor hands over to the left cap's."""
 
 @dataclass(frozen=True)
 class WStripeParameters:
-    """Transverse rubber-band grooves, evenly spaced along the rounded head path.
+    """Transverse rubber-band grooves across the head, evenly spaced along its path.
 
-    Each groove crosses the bottom and runs up both sides, opening through the
-    top edges as notches.
+    Each groove crosses the underside and runs up both sides, opening through
+    the top edges as notches, so a band wrapped around the head sits below
+    the surface all the way round.
 
-    ``start`` and ``end`` are arc-length fractions from the extended right tip
-    (0) to the head/tail junction (1). One stripe sits midway between them.
-    Width, depth and radii are in mm. Each groove floor is a surface offset
-    inward from the head by ``depth``, including its bottom fillets.
-    ``edge_radius`` rounds the exposed lips. ``top_radius`` rounds the groove
-    floor onto the top face at each side notch. The bottom turns follow the
-    inset head contour; the top stays flat between the two notches.
+    Placement is in mm along the head path. ``start_distance`` runs from the
+    right leg center toward the head's other end, to the first groove's
+    center. Keep it beyond the right leg's cavity, so bands do not cover the
+    leg opening on the mounting face. ``end_distance`` runs back from the
+    head's end at the tail junction to the last groove's center. The other
+    grooves are spaced evenly between them.
 
-    Inspect the fit at caps and tight bends: a straight groove can run out of
-    material there. Shallow grooves relative to the body top radius can also
-    prevent the notch fillets from blending. Depth must also leave room inside
-    the bottom fillets for their offset surfaces. Failed offsets or fillets
-    raise rather than changing dimensions.
+    A groove's floor lies ``depth`` inside the head: the underside raised
+    along its normal, and the side walls moved inward. Grooves are cut after
+    the head's fillets, so their lips stay sharp. Where the underside meets
+    the sides along the bottom fillet, the floor is a sharp inner corner and
+    the groove is shallower; ``w_rest_geometry`` checks that some depth
+    remains there.
     """
 
-    start: float = 0.25
-    end: float = 0.85
-    count: int = 5
-    width: float = 3
-    depth: float = 1
-    edge_radius: float = 0.2
-    top_radius: float = 0.5
+    count: int = 3
+    width: float = 6
+    depth: float = 1.5
+    start_distance: float = 25
+    end_distance: float = 15
 
     def __post_init__(self) -> None:
-        if not (isfinite(self.start) and isfinite(self.end) and 0 < self.start <= self.end < 1):
-            raise ValueError("Stripe fractions must satisfy 0 < start <= end < 1")
         if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
             raise ValueError("Stripe count must be a positive integer; use stripes=None to disable")
-        if not all(isfinite(v) and v > 0 for v in (self.width, self.depth, self.top_radius)):
-            raise ValueError("Stripe width, depth and top radius must be finite and positive")
-        if not isfinite(self.edge_radius) or not 0 < self.edge_radius < min(self.depth, self.width / 2):
-            raise ValueError("Stripe edge radius must be positive and smaller than depth and half width")
-        if self.count > 1 and self.start == self.end:
-            raise ValueError("Multiple stripes need distinct start and end fractions")
+        if not all(isfinite(v) and v > 0 for v in (self.width, self.depth)):
+            raise ValueError("Stripe width and depth must be finite and positive")
+        if not all(isfinite(v) for v in (self.start_distance, self.end_distance)):
+            raise ValueError("Stripe start and end distances must be finite")
 
 
 @dataclass(frozen=True)
@@ -165,7 +161,7 @@ class WHeadParameters:
     ``height_field``), never drops below either end's cap, and never deeper
     than ``depth`` below Z=0. ``corner_radius`` rounds the band's end corners
     in plan and ``bottom_radius`` the underside's outline. ``stripes`` cuts
-    rubber-band grooves after the bottom fillet; ``None`` omits them.
+    rubber-band grooves after every fillet; ``None`` omits them.
     """
 
     front_width: float = 18
@@ -247,6 +243,20 @@ class WRestParameters:
             raise ValueError("Head depth must be greater than tail thickness")
         if not all(isfinite(v) and v >= 0 for v in (self.top_radius, self.violin_gap)):
             raise ValueError("Top radius and violin gap must be finite and nonnegative")
+        stripes, bottom_radius = self.head.stripes, self.head.bottom_radius
+        if stripes is not None:
+            # A notch floor level with the top fillet's edge makes a tangent cut.
+            if self.top_radius and abs(stripes.depth - self.top_radius) < STRIPE_RADIUS_GAP:
+                raise ValueError(
+                    f"Stripe depth must differ from top_radius by at least {STRIPE_RADIUS_GAP} mm"
+                )
+            if bottom_radius > stripes.depth and (
+                bottom_radius - (bottom_radius - stripes.depth) * sqrt(2) < MIN_STRIPE_CORNER_DEPTH
+            ):
+                raise ValueError(
+                    "Stripe depth leaves too little groove at the head's bottom fillet; "
+                    "deepen the stripes or reduce bottom_radius"
+                )
 
 
 def w_rest_geometry(
@@ -255,9 +265,10 @@ def w_rest_geometry(
     """Fit the head's underside to the shoulder and caps, join the tail, and round the body.
 
     The underside is one fitted surface, so the head needs a single bottom
-    fillet; the tail is rounded on its own before joining. Whether the
-    remaining fillets and stripes succeed still depends on the fit; radii are
-    never reduced automatically.
+    fillet; the tail is rounded on its own before joining. Stripes are cut
+    last, after the top fillet, by solids that cross the body's faces rather
+    than follow them. Whether the fillets succeed still depends on the fit;
+    radii are never reduced automatically.
     """
     left = violin.attachment_point("left", p.left_fraction)
     right = violin.attachment_point("right", p.right_fraction)
@@ -267,7 +278,8 @@ def w_rest_geometry(
     head_path, tail_path = Wire(head_edges), Wire([tail_edge])
 
     footprint = _head_footprint(head_path, p.head)
-    underside = _head_underside(footprint, shoulder.cutter(violin_mount), head_path, p.head)
+    underside_field = _head_underside(footprint, shoulder.cutter(violin_mount), head_path, p.head)
+    underside = surface(underside_field)
     blank = extrude(footprint, amount=-(p.head.depth + 1))
     head = single_solid(blank & above(underside, 1), "Underside must leave one valid W head solid")
     head = _fillet_outline(head, _head_bottom(head), p.head.bottom_radius, "Head bottom fillet")
@@ -277,10 +289,9 @@ def w_rest_geometry(
     tail = _fillet_outline(tail, tail_bottom, p.tail.bottom_radius, "Tail bottom fillet")
     body = single_solid(head + tail, "Joining the tail must leave one valid W rest solid")
 
+    body = _fillet_outline(body, _faces_on(body, Plane.XY), p.top_radius, "Top fillet")
     if p.head.stripes is not None:
-        body = _stripe_head(body, head_path, p.head.stripes, p.top_radius)
-    else:
-        body = _fillet_outline(body, _faces_on(body, Plane.XY), p.top_radius, "Top fillet")
+        body = _stripe_head(body, head_path, footprint, underside_field, p)
     body = single_solid(body, "W rest body must be one valid solid")
     if p.tail.engraving is not None:
         body = _engrave_tail(body, head_path, tail_path, p.tail)
@@ -311,85 +322,71 @@ def _engrave_tail(body: Part, head_path: Wire, tail_path: Wire, tail: WTailParam
         raise ValueError(f"Tail engraving: {error}") from error
 
 
-def _stripe_head(body: Part, path: Wire, stripes: WStripeParameters, top_radius: float) -> Part:
-    """Cut through the top perimeter, then round the top and groove edges together.
+def stripe_distances(head_length: float, right_extend: float, stripes: WStripeParameters) -> list[float]:
+    """Each groove center's distance along the head path from its right tip, in mm."""
+    first = right_extend + stripes.start_distance
+    last = head_length - stripes.end_distance
+    if stripes.count == 1:
+        return [first]
+    if last <= first:
+        raise ValueError("Stripes need the last groove beyond the first; shorten start or end distance")
+    step = (last - first) / (stripes.count - 1)
+    return [first + step * index for index in range(stripes.count)]
 
-    Rounding them in one operation blends the unequal radii at notch corners
-    and avoids cutting a shallow groove tangent to an existing top fillet.
+
+def _stripe_head(
+    body: Part, head_path: Wire, footprint: Sketch, underside: HeightField, p: WRestParameters,
+) -> Part:
+    """Cut every groove from the finished, filleted body in one subtraction.
+
+    A groove's cutter is a slab across the head, less an inner head: the head
+    shrunk by the groove depth, from the same height field as the underside.
+    Its faces cross the body's faces instead of following them, so the cut
+    does not depend on offsetting or filleting the fitted surfaces.
     """
-    half_span = stripes.width / 2 + stripes.edge_radius
-    if min(stripes.start, 1 - stripes.end) * path.length <= half_span:
-        raise ValueError("Stripes must clear both head ends by half their width plus edge radius")
-    if stripes.count > 1:
-        spacing = (stripes.end - stripes.start) * path.length / (stripes.count - 1)
-        if spacing <= 2 * half_span:
-            raise ValueError("Stripe spacing must exceed width plus twice the edge radius")
-    reach = 2 * body.bounding_box().diagonal
-    cutters: list[Part] = []
-    wall_planes: list[Plane] = []
-    for index in range(stripes.count):
-        fraction = (stripes.start + stripes.end) / 2 if stripes.count == 1 else (
-            stripes.start + (stripes.end - stripes.start) * index / (stripes.count - 1)
-        )
-        plane = Plane(origin=path @ fraction, x_dir=(0, 0, 1), z_dir=path % fraction)
-        try:
-            cutters.append(_stripe_cutter(body, plane, stripes, reach))
-        except (ValueError, RuntimeError) as error:
-            raise ValueError(
-                f"Stripe {index + 1} at head fraction {fraction:.3f}: {error}; "
-                "adjust stripe placement or depth"
-            ) from error
-        wall_planes.extend((plane.offset(stripes.width / 2), plane.offset(-stripes.width / 2)))
+    head = p.head
+    stripes = head.stripes
+    assert stripes is not None
+    distances = stripe_distances(head_path.length, p.path.right_extend, stripes)
+    half = stripes.width / 2
+    for distance in (distances[0], distances[-1]):
+        if not head.corner_radius + half <= distance <= head_path.length - head.corner_radius - half:
+            raise ValueError("Stripes must stay on the head, clear of its rounded ends")
+    if any(b - a < stripes.width + 1 for a, b in pairwise(distances)):
+        raise ValueError("Stripes must be at least 1 mm apart; reduce their count or width")
 
-    cut = body - Compound(cutters)
-    single_solid(cut, "Stripe cuts must leave one valid solid")
-    outer = _descendants(body.faces(), cut)
-    walls = {face for plane in wall_planes for face in _faces_on(cut, plane)}
-    body = cut
-    top = _faces_on(body, Plane.XY)
-    top_set, outer_set = set(top), set(outer)
-    grooves = [face for face in body.faces() if face not in outer_set]
-    floors = [face for face in grooves if face not in walls]
-    top_edges = _edges_between(top, [face for face in body.faces() if face not in top_set])
-    radii = dict.fromkeys(top_edges, top_radius)
-    radii.update(dict.fromkeys(_edges_between(outer, grooves), stripes.edge_radius))
-    radii.update(dict.fromkeys(_edges_between(top, floors), stripes.top_radius))
-
-    # build123d's fillet accepts one radius; OCCT can blend the three radii at
-    # once: the body top, the groove lips, and the floor's turn onto the top.
-    builder = BRepFilletAPI_MakeFillet(body.wrapped)
-    for edge, radius in radii.items():
-        if radius:
-            builder.Add(radius, edge.wrapped)
-    try:
-        rounded = Part(builder.Shape())
-        return single_solid(rounded, "Stripe and top fillets must leave one valid solid")
-    except (StdFail_NotDone, Standard_Failure, ValueError) as error:
-        raise ValueError(
-            "Stripe and top fillets failed; adjust stripe placement or fillet radii"
-        ) from error
+    top, bottom = 2.0, -(head.depth + 3)
+    inner = _inner_head(footprint, underside, stripes.depth, top, bottom)
+    guard = Pos(0, 0, top) * extrude(offset(footprint, 2), amount=bottom - top)
+    across = 2 * (max(head.front_width, head.back_width) + head.bottom_radius + 2)
+    cutters = []
+    for index, distance in enumerate(distances):
+        center = head_path.position_at(distance, position_mode=PositionMode.LENGTH)
+        tangent = head_path.tangent_at(distance, position_mode=PositionMode.LENGTH)
+        frame = Plane(origin=(center.X, center.Y, (top + bottom) / 2), x_dir=_front(tangent), z_dir=(0, 0, 1))
+        slab = Location(frame) * Box(across, stripes.width, top - bottom)
+        where = f"Stripe {index + 1}, {distance - p.path.right_extend:.1f} mm past the right leg"
+        crossing = body & slab
+        if crossing is None or len(crossing.solids()) != 1:
+            raise ValueError(f"{where}, must cross the head once; move it away from bends")
+        cutter = slab & guard
+        cutter = cutter - inner if cutter is not None else None
+        if cutter is None or len(cutter.solids()) != 1 or not cutter.is_valid:
+            raise ValueError(f"{where}, did not make one valid groove cutter")
+        cutters.append(cutter.solids()[0])
+    return single_solid(body - Compound(cutters), "Stripe grooves must leave one valid solid")
 
 
-def _stripe_cutter(body: Part, plane: Plane, stripes: WStripeParameters, reach: float) -> Part:
-    """A stripe-width skin offset inward from the bottom and sides, with an open top.
+def _inner_head(footprint: Sketch, underside: HeightField, depth: float, top: float, bottom: float) -> Part:
+    """The head shrunk by ``depth``: sides moved inward, underside raised along its normal.
 
-    Opening the slice's two end faces keeps its width unchanged. Offsetting
-    only this slice avoids unrelated end-cap and tail details elsewhere on
-    the body. The top is still unfilleted so the side grooves open onto Z=0.
+    Raising each sample by ``depth * sqrt(1 + slope**2)`` offsets a smooth
+    surface by ``depth`` along its normal, to within the surface fit.
     """
-    slab = extrude(
-        Face.make_rect(reach, reach, plane), amount=stripes.width / 2,
-        both=True, dir=plane.z_dir, mode=Mode.PRIVATE,
-    )
-    band = single_solid(body & slab, "Stripe must cross a single head region")
-    openings = (
-        _faces_on(band, Plane.XY)
-        + _faces_on(band, plane.offset(stripes.width / 2))
-        + _faces_on(band, plane.offset(-stripes.width / 2))
-    )
-    return single_solid(
-        band.offset_3d(openings, -stripes.depth), "Stripe offset must produce one valid cutter",
-    )
+    gx, gy = np.gradient(underside.z, underside.spacing)
+    raised = surface(underside.with_z(underside.z + depth * np.sqrt(1 + gx**2 + gy**2)))
+    sides = Pos(0, 0, top) * extrude(offset(footprint, -depth), amount=bottom - top)
+    return single_solid(sides & above(raised, top), "Stripe inner head must be one valid solid")
 
 
 def _front(direction: Vector) -> Vector:
@@ -439,7 +436,7 @@ MIN_THICKNESS = 1.0
 
 def _head_underside(
     footprint: Sketch, cutter: Shape, head_path: Wire, head: WHeadParameters,
-) -> Face:
+) -> HeightField:
     """The shoulder's upper surface under the head, floored by the caps and the head depth."""
     box = footprint.bounding_box()
     margin = 3 * head.sample_spacing + head.bottom_radius
@@ -473,7 +470,7 @@ def _head_underside(
         raise ValueError(
             "The head's underside reaches the mounting face; lower the caps or raise violin_gap"
         )
-    return surface(field.with_z(z))
+    return field.with_z(z)
 
 
 def _cap_floor(
@@ -567,19 +564,3 @@ def _edges_between(faces: list[Face], others: list[Face]) -> list[Edge]:
     """Edges shared by one of faces and one of others, in a stable order."""
     other_edges = {edge for face in others for edge in face.edges()}
     return list(dict.fromkeys(e for face in faces for e in face.edges() if e in other_edges))
-
-
-def _descendants(faces: Iterable[Face], result: Shape) -> list[Face]:
-    """Faces of an operation's result that are, or were rebuilt from, the given input faces.
-
-    Used for the head bottom through joins/fillets and for stripe opening edges.
-    """
-    history = ShapeHistory.of(result)
-    if history is None:
-        raise ValueError("Operation must record face history")
-    trace = history.trace(face.wrapped for face in faces)
-    return [
-        face for face in result.faces()
-        if trace.is_untouched(face.wrapped) or trace.is_modified(face.wrapped)
-    ]
-
