@@ -1,0 +1,7 @@
+# W head underside rounded in its height field
+
+The W head's `bottom_radius` is no longer a fillet. The shaped underside field is resampled finely (every `bottom_radius / 4` mm, at least 0.5 mm), and `height_field.round_outline` raises it near the footprint's outline along the profile a fillet against a vertical wall would leave. That profile is tangent to the underside, uses its local slope, and meets the wall at `MAX_SLOPE` instead of vertically, leaving a slight obtuse corner about 1 mm up the wall. The surface fitted to that field already carries the rounding, so the head needs only its Boolean with the footprint. This removes the head bottom fillet, the most common construction failure at new placements.
+
+New helpers in `height_field`: `refine` resamples a field through its fitted surface, `outline_distance` gives each sample's signed distance to a closed outline in plan, and `round_outline` applies the rounding. Stripes still cut from the unrounded, coarser field, as before.
+
+`height_field.surface` now interpolates the samples instead of approximating them within a tolerance. On some fits the approximation met its tolerance at every sample yet swung millions of millimeters between them, which surfaced as "Underside must leave one valid W head solid" and made the head Boolean very slow. `surface` now raises an error if the surface strays more than 10% beyond the samples' range, and `FIT_TOLERANCE` is gone.

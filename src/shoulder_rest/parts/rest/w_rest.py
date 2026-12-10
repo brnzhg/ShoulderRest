@@ -21,7 +21,8 @@ from shoulder_rest.parts._validation import single_solid
 from shoulder_rest.parts.engraving import Engraving, engrave
 from shoulder_rest.parts.rest import RestGeometry, leg_mount
 from shoulder_rest.parts.rest.height_field import (
-    HeightField, above, limit_slope, path_coordinates, sample_top, smooth_max, surface,
+    HeightField, above, limit_slope, outline_distance, path_coordinates, refine, round_outline,
+    sample_top, smooth_max, surface,
 )
 from shoulder_rest.parts.shoulder import Shoulder
 from shoulder_rest.parts.violin_outline import ViolinOutline
@@ -131,8 +132,8 @@ class WStripeParameters:
 
     A groove's floor lies ``depth`` inside the head: the underside raised
     along its normal, and the side walls moved inward. Grooves are cut after
-    the head's fillets, so their lips stay sharp. Where the underside meets
-    the sides along the bottom fillet, the floor is a sharp inner corner and
+    the top fillet, so their lips stay sharp. Where the underside meets the
+    sides along its rounded outline, the floor is a sharp inner corner and
     the groove is shallower; ``w_rest_geometry`` checks that some depth
     remains there.
     """
@@ -160,8 +161,10 @@ class WHeadParameters:
     shoulder's upper surface, sampled every ``sample_spacing`` mm (see
     ``height_field``), never drops below either end's cap, and never deeper
     than ``depth`` below Z=0. ``corner_radius`` rounds the band's end corners
-    in plan and ``bottom_radius`` the underside's outline. ``stripes`` cuts
-    rubber-band grooves after every fillet; ``None`` omits them.
+    in plan. ``bottom_radius`` rounds the underside's outline as part of the
+    fitted surface rather than as a fillet; see ``height_field.round_outline``.
+    ``stripes`` cuts rubber-band grooves after every fillet; ``None`` omits
+    them.
     """
 
     front_width: float = 18
@@ -254,7 +257,7 @@ class WRestParameters:
                 bottom_radius - (bottom_radius - stripes.depth) * sqrt(2) < MIN_STRIPE_CORNER_DEPTH
             ):
                 raise ValueError(
-                    "Stripe depth leaves too little groove at the head's bottom fillet; "
+                    "Stripe depth leaves too little groove at the head's rounded bottom edge; "
                     "deepen the stripes or reduce bottom_radius"
                 )
 
@@ -264,11 +267,11 @@ def w_rest_geometry(
 ) -> RestGeometry:
     """Fit the head's underside to the shoulder and caps, join the tail, and round the body.
 
-    The underside is one fitted surface, so the head needs a single bottom
-    fillet; the tail is rounded on its own before joining. Stripes are cut
-    last, after the top fillet, by solids that cross the body's faces rather
-    than follow them. Whether the fillets succeed still depends on the fit;
-    radii are never reduced automatically.
+    The underside is one fitted surface with its outline already rounded, so
+    the head needs no bottom fillet; the tail is rounded on its own before
+    joining. Stripes are cut last, after the top fillet, by solids that cross
+    the body's faces rather than follow them. Whether the remaining fillets
+    succeed still depends on the fit; radii are never reduced automatically.
     """
     left = violin.attachment_point("left", p.left_fraction)
     right = violin.attachment_point("right", p.right_fraction)
@@ -279,10 +282,9 @@ def w_rest_geometry(
 
     footprint = _head_footprint(head_path, p.head)
     underside_field = _head_underside(footprint, shoulder.cutter(violin_mount), head_path, p.head)
-    underside = surface(underside_field)
+    underside = surface(_rounded_underside(underside_field, footprint, p.head.bottom_radius))
     blank = extrude(footprint, amount=-(p.head.depth + 1))
     head = single_solid(blank & above(underside, 1), "Underside must leave one valid W head solid")
-    head = _fillet_outline(head, _head_bottom(head), p.head.bottom_radius, "Head bottom fillet")
 
     tail = extrude(_tail_footprint(head_path, tail_path, p), amount=-p.tail.thickness)
     tail_bottom = _faces_on(tail, Plane.XY.offset(-p.tail.thickness))
@@ -432,6 +434,10 @@ def _end_corners(head_path: Wire, t: float, head: WHeadParameters) -> list[Vecto
 
 MIN_THICKNESS = 1.0
 """How close to the mounting face the underside may come, in mm."""
+MIN_ROUNDING_SPACING = 0.5
+"""Finest sample spacing for the underside's rounded outline, in mm."""
+OUTLINE_SPACING = 0.5
+"""Spacing of the points that trace the head's outline for rounding, in mm."""
 
 
 def _head_underside(
@@ -471,6 +477,17 @@ def _head_underside(
             "The head's underside reaches the mounting face; lower the caps or raise violin_gap"
         )
     return field.with_z(z)
+
+
+def _rounded_underside(underside: HeightField, footprint: Sketch, radius: float) -> HeightField:
+    """The underside with its outline rounded by ``radius``, sampled finely enough to show it."""
+    if not radius:
+        return underside
+    field = refine(underside, min(underside.spacing, max(radius / 4, MIN_ROUNDING_SPACING)))
+    outline = footprint.faces()[0].outer_wire()
+    count = max(int(outline.length / OUTLINE_SPACING), 64)
+    points = outline.positions([i * outline.length / count for i in range(count)], PositionMode.LENGTH)
+    return round_outline(field, outline_distance(field, [(v.X, v.Y) for v in points]), radius)
 
 
 def _cap_floor(
@@ -522,14 +539,6 @@ def _tail_footprint(head_path: Wire, tail_path: Wire, p: WRestParameters) -> Ske
             free_end = footprint.vertices().sort_by(Axis(tip, tail_direction))[-2:]
             fillet(free_end, tail.corner_radius)
     return footprint.sketch
-
-
-def _head_bottom(head: Part) -> list[Face]:
-    """Shoulder contact, cap and blend faces of the head before the tail joins.
-
-    Every head side wall reaches the Z=0 mounting face; the bottom lies entirely below it.
-    """
-    return [face for face in head.faces() if face.bounding_box().max.Z < -1e-6]
 
 
 def _fillet_outline(body: Part, faces: list[Face], radius: float, name: str) -> Part:
